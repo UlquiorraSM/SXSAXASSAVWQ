@@ -1,5 +1,5 @@
 --[[
-    BERKSHA | Saber Showdown v4.4.43
+    BERKSHA | Saber Showdown v4.4.44
     v4.2.8: Auto Slap without native movement lock; cached single animation track.
     v4.2.9: shared candidate cache; throttled Perfect Block/Auto Slap/Auto Push work.
     v4.3.1: rebuilt Fly with BodyMovers; restored supplied continuous Touch Fling pulse.
@@ -52,6 +52,7 @@
     v4.4.41: harden Auto Disarm OFF cleanup/title badge; retry newly replicated style animation mappings; add saber-type/style outcome telemetry.
     v4.4.42: remove Auto Half spin; use native Feint first; detect animation restarts as new swings; start follow-up watcher immediately; re-arm only the native half window; never substitute a full swing.
     v4.4.43: remove automatic Emotes startup loader; add a guarded Utility button for manual Emotes script launch with retry-safe error reporting.
+    v4.4.44: remove visible Swing Diagnostics and Disarm Log panels; add configurable Auto Half hotkey; retire Auto Swingblock runtime and UI.
     Lightsaber-Game (Referenz-Dump: src/Hub/Game/Scripts.lua).
     Kein PlaceId-Gate: laeuft in jeder Place.
 
@@ -115,7 +116,7 @@ local vimWarned = false
 
 local Settings = {
     AutoHalf = false,
-    AutoSwingblock = false,
+    AutoHalfHotkey = "F5",
     AutoDisarm = false,
     AutoDisarmHotkey = "F8",
     HalfDelayMs = 120,
@@ -162,8 +163,6 @@ local Settings = {
     PixelFonts = false,
     GamePerformanceOptimizer = false,
     OverviewActivityLog = true,
-    OverviewSwingDiagnostics = true,
-    OverviewDisarmLog = true,
     AntiAFK = false,
     Noclip = false,
     Fly = false,
@@ -436,6 +435,7 @@ do
         if ok and item and item ~= Enum.KeyCode.Unknown then return name end
         return fallback
     end
+    Settings.AutoHalfHotkey = validKeyName(Settings.AutoHalfHotkey, "F5")
     Settings.AutoSlapHotkey = validKeyName(Settings.AutoSlapHotkey, "F6")
     Settings.PerfectBlockHotkey = validKeyName(Settings.PerfectBlockHotkey, "F7")
     Settings.AutoDisarmHotkey = validKeyName(Settings.AutoDisarmHotkey, "F8")
@@ -2222,33 +2222,6 @@ local Half = {
     pendingAnimationEdgeAt = nil,
 }
 
--- Auto Swingblock uses the game's own Block module. This keeps local state,
--- the server Block/Unblock remotes, block animation, and direction updates in sync.
-local AutoSwingblockRuntime = {
-    owned = false,
-    suspended = 0,
-    nextAttemptAt = 0,
-    lastStatus = "",
-}
-
-local function userHoldingBlock()
-    local held = false
-    pcall(function()
-        held = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
-    end)
-    return held
-end
-
-local function autoSwingblockStatus(message)
-    message = tostring(message or "")
-    if AutoSwingblockRuntime.lastStatus == message then return end
-    AutoSwingblockRuntime.lastStatus = message
-    local label = UIRefs and UIRefs.autoSwingblockStatus
-    if label and label.Parent then
-        label.Text = "Auto Swingblock: " .. (message ~= "" and message or "OFF")
-    end
-end
-
 local function nativeBlockModule()
     local module = getSaberModule("Block")
     if module and type(module.Block) == "function" and type(module.Unblock) == "function" then
@@ -2639,15 +2612,11 @@ local function queueFollowupSwing(blocking, multiEnabled, canContinueMulti)
     Half.awaitingFollowupConfirm = true
 
     local currentState = getClientState()
-    local blockWasActive = blocking == true or Settings.AutoSwingblock == true
+    local blockWasActive = blocking == true
         or (currentState ~= nil and (currentState.blocking == true
             or currentState.mblocking == true or currentState.secondaryDown == true))
         or userHoldingBlock()
     local needsBlockWindow = blockWasActive
-
-    if needsBlockWindow then
-        AutoSwingblockRuntime.suspended += 1
-    end
 
     task.spawn(function()
         local state = getClientState()
@@ -2849,22 +2818,15 @@ local function queueFollowupSwing(blocking, multiEnabled, canContinueMulti)
         local latestState = getClientState() or state
         local manualBlockStillHeld = userHoldingBlock()
             or (latestState and (latestState.secondaryDown == true or latestState.mblocking == true))
-        local shouldRestoreBlock = (Settings.AutoSwingblock == true or manualBlockStillHeld)
-            and (blockWasActive or Settings.AutoSwingblock == true)
+        local shouldRestoreBlock = manualBlockStillHeld and blockWasActive
 
         if shouldRestoreBlock and alive and latestState and blockModule then
             local canBlock = canNativeBlock(latestState)
             if canBlock and latestState.blocking ~= true then
                 local ok = pcall(blockModule.Block, latestState)
-                if ok and Settings.AutoSwingblock then
-                    AutoSwingblockRuntime.owned = true
-                end
             end
         end
 
-        if needsBlockWindow then
-            AutoSwingblockRuntime.suspended = math.max(0, AutoSwingblockRuntime.suspended - 1)
-        end
         Half.followupInProgress = false
         restoreAutoHalfMouseDown()
 
@@ -3207,7 +3169,7 @@ local function stepAutoHalf()
     else
         swinging = Mirror.Swinging == true
     end
-    local blocking = Mirror.Blocking == true or Settings.AutoSwingblock == true
+    local blocking = Mirror.Blocking == true
     local localClientState = getClientState()
     if Half.phase == "wait" and Half.fired and localClientState
         and localClientState.recovering == true and localClientState.bouncing ~= true then
@@ -3518,68 +3480,6 @@ local function stepAutoHalf()
         else
             halfSetStatus("armed · waiting for your next swing")
         end
-    end
-end
-
---// Auto Swingblock --------------------------------------------------------
--- Keep the game's native directional block active throughout a live match.
--- The game still enforces its normal angle, range, and BlockPoints rules.
-local function releaseAutoSwingblock()
-    if not AutoSwingblockRuntime.owned then return end
-    local state = getClientState()
-    local blockModule = nativeBlockModule()
-    if state and state.blocking == true and blockModule
-        and not userHoldingBlock() and state.secondaryDown ~= true and state.mblocking ~= true then
-        pcall(blockModule.Unblock, state)
-    end
-    AutoSwingblockRuntime.owned = false
-end
-
-local function stepAutoSwingblock(now)
-    if not alive then return end
-    if not Settings.AutoSwingblock then
-        releaseAutoSwingblock()
-        autoSwingblockStatus("OFF")
-        return
-    end
-    if AutoSwingblockRuntime.suspended > 0 then return end
-    if now < AutoSwingblockRuntime.nextAttemptAt then return end
-    AutoSwingblockRuntime.nextAttemptAt = now + 0.12
-
-    local matchActive = false
-    pcall(function()
-        matchActive = ENV.BerkshaIsMatchActive and ENV.BerkshaIsMatchActive() == true
-    end)
-    if not matchActive then
-        releaseAutoSwingblock()
-        autoSwingblockStatus("waiting for match start")
-        return
-    end
-
-    local state = getClientState()
-    local blockModule = nativeBlockModule()
-    if not state or not blockModule then
-        autoSwingblockStatus("waiting for native Block module/state")
-        return
-    end
-
-    if state.blocking == true then
-        autoSwingblockStatus("BLOCKED · native guard active")
-        return
-    end
-
-    local allowed, reason = canNativeBlock(state)
-    if not allowed then
-        autoSwingblockStatus(reason or "waiting for block availability")
-        return
-    end
-
-    local ok = pcall(blockModule.Block, state)
-    if ok then
-        AutoSwingblockRuntime.owned = true
-        autoSwingblockStatus("BLOCKED · native guard active")
-    else
-        autoSwingblockStatus("native block call failed")
     end
 end
 
@@ -4479,541 +4379,18 @@ end
         return context
     end
 
-    -- Dedicated Disarm-only log. It has its own buffer and pause/clear state,
-    -- so disarm telemetry remains available even when general Swing Diagnostics
-    -- is paused or its 800-record buffer is full.
-    ENV.BerkshaDisarmLog = (function()
-        local api = {}
-        local entries = {}
-        local listeners = {}
-        local sequence = 0
-        local listenerSerial = 0
-        local enabled = Settings.OverviewDisarmLog ~= false
-        local maxRecords = 900
-        local stats = {
-            requests = 0, confirmed = 0, skipEvents = 0, failed = 0,
-            latencyTotalMs = 0, latencySamples = 0, coalescedEvents = 0,
-            byStyle = {},
-        }
-        local targetSerials = setmetatable({}, { __mode = "k" })
-        local targetSaberMetaCache = setmetatable({}, { __mode = "k" })
-        local nextTargetSerial = 0
-
-        local function getTargetSaberMetadata(model)
-            if not model then return "Unknown", "Unknown" end
-            local now = os.clock()
-            local cached = targetSaberMetaCache[model]
-            if cached and now - (cached.at or 0) < 0.50 then
-                return cached.saberType, cached.saberStyle
-            end
-
-            local saberType, saberStyle = "Unknown", "Unknown"
-            pcall(function()
-                saberType = tostring(model:GetAttribute("Type") or model:GetAttribute("SaberType") or "Unknown")
-            end)
-            pcall(function()
-                local serverState = getSaberModule("ServerState")
-                local value = serverState and type(serverState.Get) == "function"
-                    and serverState.Get(model, "CurrentStyle") or nil
-                if value == nil or value == "" then
-                    value = model:GetAttribute("CurrentStyle")
-                end
-                if value ~= nil and tostring(value) ~= "" then
-                    saberStyle = tostring(value)
-                end
-            end)
-            targetSaberMetaCache[model] = {
-                at = now,
-                saberType = saberType,
-                saberStyle = saberStyle,
-            }
-            return saberType, saberStyle
-        end
-        local routineEventWindows = {
-            AUTO_DISARM_RECORD_CREATED = 3.0,
-            AUTO_DISARM_START_MARKER_SYNCED = 3.0,
-            AUTO_DISARM_TIMING_PROFILE_UPDATED = 8.0,
-            AUTO_DISARM_TIMING_PREDICTED = 4.0,
-            AUTO_DISARM_TIMING_RECOVERED = 3.0,
-            AUTO_DISARM_TRAIL_ENDED = 2.0,
-            AUTO_DISARM_PREARM_SKIPPED = 3.0,
-            AUTO_DISARM_SKIPPED = 3.0,
-            AUTO_DISARM_DIRECTION_SKIP = 2.0,
-            AUTO_DISARM_GATE_WAIT = 1.0,
-            AUTO_DISARM_WAITING_FOR_NATIVE_TARGET = 2.0,
-        }
-        local routineLastAt = {}
-        local routineAggregates = {}
-
-        local function routineTargetKey(model)
-            if not model then return "none" end
-            if not targetSerials[model] then
-                nextTargetSerial += 1
-                targetSerials[model] = nextTargetSerial
-            end
-            return tostring(targetSerials[model])
-        end
-
-        local function routineEventKey(eventText, model, details)
-            details = details or {}
-            local reason = tostring(details.reason or details.result or details.timingMode or "")
-            local animationId = tostring(details.animationId or "")
-            local direction = tostring(details.swingDirection or "")
-            local distance = tonumber(details.distance)
-            local broadGate = eventText == "AUTO_DISARM_PREARM_SKIPPED"
-                or eventText == "AUTO_DISARM_SKIPPED"
-                or eventText == "AUTO_DISARM_DIRECTION_SKIP"
-            if broadGate and (reason:find("outside disarm range", 1, true)
-                or reason:find("not native cursor target", 1, true)
-                or reason:find("no left/right cursor sector", 1, true)
-                or reason:find("swing outside selected cursor side", 1, true)) then
-                -- Group the same routine gate across off-target dummies; preserve
-                -- repeat counts and latest target/distance in the export summary.
-                return eventText .. "|gate|" .. reason .. "|" .. direction
-            end
-            return eventText .. "|target:" .. routineTargetKey(model)
-                .. "|anim:" .. animationId .. "|dir:" .. direction .. "|reason:" .. reason
-        end
-
-        local function safeValue(value)
-            if value == nil then return "nil" end
-            local valueType = typeof(value)
-            if valueType == "Instance" then
-                local ok, name = pcall(function() return value:GetFullName() end)
-                return ok and name or tostring(value)
-            end
-            if valueType == "Vector3" then
-                return string.format("%.2f, %.2f, %.2f", value.X, value.Y, value.Z)
-            end
-            if type(value) == "number" then
-                if value ~= value then return "NaN" end
-                return string.format("%.4f", value)
-            end
-            return tostring(value):gsub("\n", " "):gsub("\r", " ")
-        end
-
-        function api.Add(eventName, model, details, level)
-            if not enabled then return nil end
-            local eventText = tostring(eventName or "DISARM_EVENT")
-            details = details or {}
-            local saberType, saberStyle = getTargetSaberMetadata(model)
-            saberType = tostring(details.saberType or saberType or "Unknown")
-            saberStyle = tostring(details.saberStyle or saberStyle or "Unknown")
-            local styleKey = saberType .. " / " .. saberStyle
-            local styleStats = stats.byStyle[styleKey]
-            if not styleStats then
-                styleStats = { requests = 0, confirmed = 0, skipEvents = 0, failed = 0 }
-                stats.byStyle[styleKey] = styleStats
-            end
-
-            if eventText == "AUTO_DISARM_REQUEST_SENT" then
-                stats.requests += 1
-                styleStats.requests += 1
-            end
-            if eventText == "AUTO_DISARM_SERVER_CONFIRMED" then
-                stats.confirmed += 1
-                styleStats.confirmed += 1
-                local latency = tonumber(details.latencyMs or details.confirmationLatencyMs)
-                if latency and latency >= 0 and latency < 10000 then
-                    stats.latencyTotalMs += latency
-                    stats.latencySamples += 1
-                end
-            end
-            if eventText:find("SKIP", 1, true) or eventText == "AUTO_DISARM_CONFIRMATION_TIMEOUT" then
-                stats.skipEvents += 1
-                styleStats.skipEvents += 1
-            end
-            if eventText:find("FAILED", 1, true) or eventText:find("BLOCKED", 1, true) then
-                stats.failed += 1
-                styleStats.failed += 1
-            end
-
-            local window = routineEventWindows[eventText]
-            if window then
-                local now = os.clock()
-                local key = routineEventKey(eventText, model, details)
-                local previousAt = routineLastAt[key] or -math.huge
-                if now - previousAt < window then
-                    stats.coalescedEvents += 1
-                    local aggregate = routineAggregates[key]
-                    if not aggregate then
-                        aggregate = {
-                            event = eventText,
-                            key = key,
-                            firstAt = previousAt,
-                            lastAt = now,
-                            repeats = 0,
-                            target = model and model.Name or "none",
-                            reason = tostring(details and (details.reason or details.result) or ""),
-                            animationId = tostring(details and details.animationId or ""),
-                            lastDistance = details and details.distance or "unknown",
-                        }
-                        routineAggregates[key] = aggregate
-                    end
-                    aggregate.repeats += 1
-                    aggregate.lastAt = now
-                    aggregate.target = model and model.Name or aggregate.target
-                    aggregate.lastDistance = details and details.distance or aggregate.lastDistance
-                    aggregate.lastDirection = details and details.swingDirection or aggregate.lastDirection
-                    return nil
-                end
-                routineLastAt[key] = now
-            end
-
-            sequence += 1
-            local targetName = "none"
-            local targetPlayer = "NPC/Dummy"
-            if model then
-                pcall(function() targetName = model.Name end)
-                local player = Players:GetPlayerFromCharacter(model)
-                if player then targetPlayer = player.Name .. " / " .. player.DisplayName end
-            end
-            local record = {
-                seq = sequence,
-                elapsed = os.clock(),
-                wall = os.date("%H:%M:%S"),
-                event = eventText,
-                level = tostring(level or "info"),
-                target = targetName,
-                targetPlayer = targetPlayer,
-                place = tostring(game.PlaceId),
-                pingMs = "unknown",
-                details = {},
-            }
-            pcall(function() record.pingMs = string.format("%.1f", LocalPlayer:GetNetworkPing() * 1000) end)
-            record.details.saberType = saberType
-            record.details.saberStyle = saberStyle
-            for key, value in pairs(details or {}) do
-                record.details[tostring(key)] = safeValue(value)
-            end
-
-            -- Capture only data not already included by the caller. In
-            -- particular, do not repeat the expensive native target arbitration
-            -- for every Auto Disarm event when its gate details are already known.
-            pcall(function()
-                local character = LocalPlayer and LocalPlayer.Character
-                local localRoot = character and getRoot(character)
-                local targetRoot = model and getRoot(model)
-                if localRoot then
-                    if record.details.localPosition == nil then
-                        record.details.localPosition = safeValue(localRoot.Position)
-                    end
-                    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-                    if humanoid then
-                        local moveDirection = humanoid.MoveDirection
-                        local velocity = localRoot.AssemblyLinearVelocity
-                        record.details.localMoving = record.details.localMoving
-                            or safeValue(moveDirection.Magnitude >= 0.08 or Vector3.new(velocity.X, 0, velocity.Z).Magnitude >= 2.5)
-                        record.details.localMoveDirection = record.details.localMoveDirection or safeValue(moveDirection)
-                        record.details.localHorizontalSpeed = record.details.localHorizontalSpeed
-                            or safeValue(Vector3.new(velocity.X, 0, velocity.Z).Magnitude)
-                    end
-                end
-                if targetRoot and record.details.targetPosition == nil then
-                    record.details.targetPosition = safeValue(targetRoot.Position)
-                end
-                if localRoot and targetRoot then
-                    record.details.distance = record.details.distance
-                        or string.format("%.2f", (targetRoot.Position - localRoot.Position).Magnitude)
-                    if record.details.targetLocalOffset == nil then
-                        record.details.targetLocalOffset = safeValue(localRoot.CFrame:PointToObjectSpace(targetRoot.Position))
-                    end
-                end
-                local state = nil
-                if record.details.localBlocking == nil or record.details.localManualBlocking == nil
-                    or record.details.localDirectionCache == nil then
-                    state = getClientState()
-                end
-                if state then
-                    record.details.localBlocking = record.details.localBlocking or safeValue(state.blocking)
-                    record.details.localManualBlocking = record.details.localManualBlocking or safeValue(state.mblocking)
-                    record.details.localDirectionCache = record.details.localDirectionCache or safeValue(state.directionCache)
-                end
-                if model and record.details.targetDisarmed == nil then
-                    record.details.targetDisarmed = safeValue(model:GetAttribute("Disarmed"))
-                end
-                if model and record.details.targetBlocking == nil then
-                    local serverState = getSaberModule("ServerState")
-                    local targetBlocking = nil
-                    if serverState and type(serverState.Get) == "function" then
-                        pcall(function() targetBlocking = serverState.Get(model, "Blocking") end)
-                    end
-                    if targetBlocking ~= nil then
-                        record.details.targetBlocking = safeValue(targetBlocking)
-                    end
-                end
-                if record.details.nativeClosestTarget == nil or record.details.nativeTargetSource == nil then
-                    local nativeTarget, nativeSource = getNativeClosestBlockTarget()
-                    record.details.nativeClosestTarget = record.details.nativeClosestTarget
-                        or (nativeTarget and nativeTarget.Name or "none")
-                    record.details.nativeTargetSource = record.details.nativeTargetSource or safeValue(nativeSource)
-                end
-            end)
-            table.insert(entries, record)
-            while #entries > maxRecords do table.remove(entries, 1) end
-            for _, callback in pairs(listeners) do
-                pcall(callback, record)
-            end
-            return record
-        end
-
-        function api.IsEnabled() return enabled end
-        function api.SetEnabled(value)
-            enabled = value == true
-            Settings.OverviewDisarmLog = enabled
-            if SettingsRuntime and type(SettingsRuntime.scheduleSave) == "function" then
-                SettingsRuntime.scheduleSave()
-            end
-        end
-        function api.GetRecords() return entries end
-        function api.GetCount() return #entries end
-        function api.GetMaxRecords() return maxRecords end
-        function api.GetStats()
-            local copy = table.clone(stats)
-            copy.byStyle = {}
-            for key, value in pairs(stats.byStyle or {}) do
-                copy.byStyle[key] = table.clone(value)
-            end
-            return copy
-        end
-        function api.Clear()
-            table.clear(entries)
-            table.clear(routineLastAt)
-            table.clear(routineAggregates)
-            stats.requests = 0
-            stats.confirmed = 0
-            stats.skipEvents = 0
-            stats.failed = 0
-            stats.latencyTotalMs = 0
-            stats.latencySamples = 0
-            stats.coalescedEvents = 0
-            table.clear(stats.byStyle)
-            table.clear(targetSaberMetaCache)
-        end
-
-        function api.Subscribe(callback)
-            listenerSerial += 1
-            local id = listenerSerial
-            listeners[id] = callback
-            local connection = { Connected = true }
-            function connection:Disconnect()
-                if not self.Connected then return end
-                self.Connected = false
-                listeners[id] = nil
-            end
-            return connection
-        end
-
-        function api.FormatRecord(record)
-            if not record then return "" end
-            local keys, parts = {}, {}
-            for key in pairs(record.details or {}) do table.insert(keys, key) end
-            table.sort(keys)
-            for _, key in ipairs(keys) do
-                table.insert(parts, key .. "=" .. tostring(record.details[key]))
-            end
-            return string.format("#%04d [%s +%.3fs] %s | target=%s (%s) | ping=%sms\n%s",
-                record.seq or 0, tostring(record.wall or "--:--:--"), tonumber(record.elapsed) or 0,
-                tostring(record.event or "EVENT"), tostring(record.target or "none"),
-                tostring(record.targetPlayer or "unknown"), tostring(record.pingMs or "?"),
-                table.concat(parts, " | "))
-        end
-
-        function api.ExportText()
-            local lines = {
-                "BERKSHA DISARM LOG",
-                "Place=" .. tostring(game.PlaceId) .. " | Player=" .. tostring(LocalPlayer.Name),
-                "Records=" .. tostring(#entries) .. "/" .. tostring(maxRecords),
-                "Stats=requests:" .. tostring(stats.requests) .. ", confirmed:" .. tostring(stats.confirmed)
-                    .. ", skips:" .. tostring(stats.skipEvents) .. ", failures:" .. tostring(stats.failed)
-                    .. ", coalescedRoutine:" .. tostring(stats.coalescedEvents)
-                    .. ", avgConfirmMs:" .. (stats.latencySamples > 0 and string.format("%.1f", stats.latencyTotalMs / stats.latencySamples) or "n/a"),
-                "------------------------------------------------------------",
-            }
-            for styleKey, styleStats in pairs(stats.byStyle or {}) do
-                table.insert(lines, "Saber=" .. tostring(styleKey)
-                    .. " | requests=" .. tostring(styleStats.requests or 0)
-                    .. " | confirmed=" .. tostring(styleStats.confirmed or 0)
-                    .. " | skips=" .. tostring(styleStats.skipEvents or 0)
-                    .. " | failures=" .. tostring(styleStats.failed or 0))
-            end
-            for _, record in ipairs(entries) do
-                table.insert(lines, api.FormatRecord(record))
-                table.insert(lines, "------------------------------------------------------------")
-            end
-            if next(routineAggregates) then
-                table.insert(lines, "COALESCED ROUTINE EVENTS (repetitive telemetry retained as counts)")
-                local aggregates = {}
-                for _, item in pairs(routineAggregates) do table.insert(aggregates, item) end
-                table.sort(aggregates, function(a, b) return (a.lastAt or 0) > (b.lastAt or 0) end)
-                for index, item in ipairs(aggregates) do
-                    if index > 120 then break end
-                    table.insert(lines, string.format("%s | target=%s | repeats=%d | reason=%s | animationId=%s | lastDistance=%s | lastDirection=%s",
-                        tostring(item.event), tostring(item.target), tonumber(item.repeats) or 0,
-                        tostring(item.reason), tostring(item.animationId), tostring(item.lastDistance), tostring(item.lastDirection)))
-                end
-            end
-            return table.concat(lines, "\n")
-        end
-        return api
-    end)()
-
-    -- Session-wide swing recorder. Kept in a nested function scope so this
-    -- diagnostics subsystem does not consume the already-tight main-chunk
-    -- local-register budget. Records are bounded in memory and exportable.
+    -- Lightweight swing signal tracker. The diagnostics recorder/UI has been removed;
+    -- these hooks remain only because Perfect Block and Auto Disarm consume native
+    -- Start/Stopped keyframe notifications and the latest observed swing target.
     local SwingDiagnostics = (function()
         local api = {}
-        local entries = {}
-        local listeners = {}
-        local listenerSerial = 0
-        local sequence = 0
-        local enabled = Settings.OverviewSwingDiagnostics ~= false
-        local maxRecords = 800
         local seenTracks = setmetatable({}, { __mode = "k" })
         local latestTarget = nil
         local latestSwingId = nil
-        local latestSwingAt = 0
-        local lastHealth = nil
-        local healthCharacter = nil
 
-        local function vecText(value)
-            if typeof(value) ~= "Vector3" then return tostring(value or "-") end
-            return string.format("%.2f, %.2f, %.2f", value.X, value.Y, value.Z)
-        end
-
-        local function safeText(value)
-            if value == nil then return "nil" end
-            local valueType = typeof(value)
-            if valueType == "Vector3" then return vecText(value) end
-            if valueType == "CFrame" then return vecText(value.Position) end
-            if valueType == "Instance" then
-                local ok, result = pcall(function() return value:GetFullName() end)
-                return ok and result or tostring(value)
-            end
-            if valueType == "EnumItem" then return tostring(value) end
-            if type(value) == "number" then
-                if value ~= value then return "NaN" end
-                return string.format("%.4f", value)
-            end
-            return tostring(value)
-        end
-
-        local function getSnapshot(model)
-            local snap = {}
-            local now = os.clock()
-            snap.elapsed = string.format("%.3fs", now)
-            pcall(function() snap.wall = os.date("%H:%M:%S") end)
-            snap.place = tostring(game.PlaceId)
-            snap.windowFocused = tostring(windowFocused)
-            snap.matchActive = "unknown"
-            pcall(function()
-                snap.matchActive = tostring(ENV.BerkshaIsMatchActive and ENV.BerkshaIsMatchActive() == true)
-            end)
-            snap.perfectBlock = tostring(Settings.PerfectBlock == true)
-            snap.autoDisarm = tostring(Settings.AutoDisarm == true)
-            snap.autoSwingblock = tostring(Settings.AutoSwingblock == true)
-            snap.pingMs = "unknown"
-            pcall(function() snap.pingMs = string.format("%.1f", LocalPlayer:GetNetworkPing() * 1000) end)
-
-            local myCharacter = getCharacter()
-            local myRoot = myCharacter and getRoot(myCharacter)
-            local targetRoot = model and getRoot(model)
-            snap.localCharacter = myCharacter and myCharacter.Name or "nil"
-            snap.localRoot = myRoot and vecText(myRoot.Position) or "nil"
-            snap.localLook = myRoot and vecText(myRoot.CFrame.LookVector) or "nil"
-            if model then
-                snap.target = model.Name
-                snap.targetRoot = targetRoot and vecText(targetRoot.Position) or "nil"
-                snap.targetLook = targetRoot and vecText(targetRoot.CFrame.LookVector) or "nil"
-                if myRoot and targetRoot then
-                    snap.distance = string.format("%.2f", (targetRoot.Position - myRoot.Position).Magnitude)
-                    snap.targetLocal = vecText(myRoot.CFrame:PointToObjectSpace(targetRoot.Position))
-                end
-                local player = Players:GetPlayerFromCharacter(model)
-                if player then
-                    snap.targetPlayer = player.Name
-                    snap.targetDisplay = player.DisplayName
-                    snap.targetUserId = tostring(player.UserId)
-                else
-                    snap.targetPlayer = "NPC/Dummy"
-                end
-                pcall(function() snap.targetDisarmed = tostring(model:GetAttribute("Disarmed")) end)
-                local targetHumanoid = model:FindFirstChildOfClass("Humanoid")
-                if targetHumanoid then
-                    snap.targetHealth = string.format("%.1f/%.1f", targetHumanoid.Health, targetHumanoid.MaxHealth)
-                end
-                local head = model:FindFirstChild("Head")
-                local camera = workspace.CurrentCamera
-                if head and camera then
-                    local point, onScreen = camera:WorldToViewportPoint(head.Position)
-                    snap.targetScreen = string.format("%.1f,%.1f,z=%.2f,onScreen=%s", point.X, point.Y, point.Z, tostring(onScreen))
-                    snap.viewport = vecText(Vector3.new(camera.ViewportSize.X, camera.ViewportSize.Y, 0))
-                end
-            else
-                snap.target = latestTarget and latestTarget.Name or "none"
-            end
-
-            local state
-            pcall(function() state = getClientState() end)
-            if state then
-                pcall(function() snap.directionCache = safeText(state.directionCache) end)
-                pcall(function() snap.blocking = safeText(state.blocking) end)
-                pcall(function() snap.mblocking = safeText(state.mblocking) end)
-                pcall(function() snap.secondaryDown = safeText(state.secondaryDown) end)
-                pcall(function() snap.attacking = safeText(state.attacking) end)
-                pcall(function() snap.swinging = safeText(state.swinging) end)
-                pcall(function() snap.canHalfSwing = safeText(state.canHalfSwing) end)
-                pcall(function() snap.bouncing = safeText(state.bouncing) end)
-                pcall(function() snap.mouseLock = safeText(state.mouseLock) end)
-            else
-                snap.clientState = "unavailable"
-            end
-            snap.serverSwinging = tostring(Mirror.Swinging)
-            snap.serverAttacking = tostring(Mirror.Attacking)
-            snap.serverBlocking = tostring(Mirror.Blocking)
-            snap.mouse = "unknown"
-            pcall(function()
-                local mouse = UserInputService:GetMouseLocation()
-                snap.mouse = vecText(Vector3.new(mouse.X, mouse.Y, 0))
-            end)
-            snap.localHealth = "unknown"
-            local localHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
-            if localHumanoid then
-                snap.localHealth = string.format("%.1f/%.1f", localHumanoid.Health, localHumanoid.MaxHealth)
-            end
-            return snap
-        end
-
-        function api.Add(eventName, model, details, level)
-            local eventText = tostring(eventName or "EVENT")
-            local isDisarmEvent = eventText:sub(1, 12) == "AUTO_DISARM_"
-                or eventText:sub(1, 7) == "DISARM_"
-            if isDisarmEvent then
-                local disarmLog = ENV.BerkshaDisarmLog
-                if disarmLog then disarmLog.Add(eventText, model, details, level) end
-                -- The dedicated Disarm Log already contains the full disarm
-                -- timeline. Avoid building a second, much heavier Swing snapshot.
-                if Settings.OverviewDisarmLog ~= false then return nil end
-            end
-            if not enabled then return nil end
-            sequence += 1
-            if model then latestTarget = model end
-            local record = {
-                seq = sequence,
-                event = tostring(eventName or "EVENT"),
-                level = tostring(level or "info"),
-                snapshot = getSnapshot(model or latestTarget),
-                details = {},
-            }
-            for key, value in pairs(details or {}) do
-                record.details[tostring(key)] = safeText(value)
-            end
-            table.insert(entries, record)
-            while #entries > maxRecords do table.remove(entries, 1) end
-            for _, callback in pairs(listeners) do
-                pcall(callback, record)
-            end
-            return record
+        function api.Add()
+            -- Intentionally no-op: detailed Swing Diagnostics and Disarm Log are retired.
+            return nil
         end
 
         function api.AttachTrack(model, track)
@@ -5021,167 +4398,31 @@ end
             seenTracks[track] = true
             pcall(function()
                 local keyframeConnection = track.KeyframeReached:Connect(function(keyframeName)
-                    local playbackSpeed = "unknown"
-                    pcall(function() playbackSpeed = track:GetSpeed() end)
                     if keyframeName == "Start" and type(PerfectBlock.noteSwingStart) == "function" then
                         pcall(PerfectBlock.noteSwingStart, model, track, os.clock())
                     end
-                    api.Add("ANIMATION_KEYFRAME", model, {
-                        keyframe = keyframeName,
-                        timePosition = track.TimePosition,
-                        trackLength = track.Length,
-                        playbackSpeed = playbackSpeed,
-                    })
                 end)
                 trackConnection(keyframeConnection)
             end)
             pcall(function()
                 local stoppedConnection = track.Stopped:Connect(function()
-                    local playbackSpeed = "unknown"
-                    pcall(function() playbackSpeed = track:GetSpeed() end)
                     if type(PerfectBlock.noteSwingStopped) == "function" then
                         pcall(PerfectBlock.noteSwingStopped, model, track, os.clock())
                     end
-                    api.Add("SWING_TRACK_STOPPED", model, {
-                        animationId = track.Animation and track.Animation.AnimationId or "unknown",
-                        timePosition = track.TimePosition,
-                        trackLength = track.Length,
-                        playbackSpeed = playbackSpeed,
-                    })
                 end)
                 trackConnection(stoppedConnection)
             end)
             return true
         end
 
-        function api.IsEnabled() return enabled end
-        function api.SetEnabled(value)
-            enabled = value == true
-            Settings.OverviewSwingDiagnostics = enabled
-            if SettingsRuntime and type(SettingsRuntime.scheduleSave) == "function" then
-                SettingsRuntime.scheduleSave()
-            end
-        end
-        function api.GetRecords() return entries end
-        function api.GetCount() return #entries end
-        function api.GetMaxRecords() return maxRecords end
-        -- Overview's Swing Diagnostics counter reads this method. Keep the
-        -- summary derived from the bounded session buffer so the UI never
-        -- depends on a separate mutable counter that could drift on Clear.
-        function api.GetStats()
-            local result = { requests = 0, confirmed = 0, skipEvents = 0 }
-            for _, record in ipairs(entries) do
-                local eventName = string.upper(tostring(record.event or ""))
-                if eventName == "AUTO_DISARM_REQUEST_SENT"
-                    or eventName == "AUTO_DISARM_PULSE_STARTED"
-                    or eventName == "PERFECT_BLOCK_DIRECTION_SENT" then
-                    result.requests += 1
-                end
-                if string.find(eventName, "CONFIRMED", 1, true) then
-                    result.confirmed += 1
-                end
-                if string.find(eventName, "SKIP", 1, true) then
-                    result.skipEvents += 1
-                end
-            end
-            return result
-        end
-        function api.Clear() table.clear(entries) end
-
-        function api.Subscribe(callback)
-            listenerSerial += 1
-            local id = listenerSerial
-            listeners[id] = callback
-            local connection = { Connected = true }
-            function connection:Disconnect()
-                if not self.Connected then return end
-                self.Connected = false
-                listeners[id] = nil
-            end
-            return connection
-        end
-
-        function api.FormatRecord(record)
-            if not record then return "" end
-            local snapParts = {}
-            local snapshotKeys = {}
-            for key in pairs(record.snapshot or {}) do table.insert(snapshotKeys, key) end
-            table.sort(snapshotKeys)
-            for _, key in ipairs(snapshotKeys) do
-                table.insert(snapParts, key .. "=" .. tostring(record.snapshot[key]))
-            end
-            local detailParts = {}
-            local detailKeys = {}
-            for key in pairs(record.details or {}) do table.insert(detailKeys, key) end
-            table.sort(detailKeys)
-            for _, key in ipairs(detailKeys) do
-                table.insert(detailParts, key .. "=" .. tostring(record.details[key]))
-            end
-            local wall = record.snapshot and record.snapshot.wall or "--:--:--"
-            local target = record.snapshot and record.snapshot.target or "none"
-            return string.format("#%04d [%s +%s] %s | target=%s\nDETAILS: %s\nSTATE: %s",
-                record.seq or 0, wall, record.snapshot and record.snapshot.elapsed or "?",
-                tostring(record.event), tostring(target), table.concat(detailParts, " | "), table.concat(snapParts, " | "))
-        end
-
-        function api.ExportText()
-            local lines = {
-                "BERKSHA SWING DIAGNOSTICS",
-                "Place=" .. tostring(game.PlaceId) .. " | Player=" .. tostring(LocalPlayer.Name),
-                "Records=" .. tostring(#entries) .. "/" .. tostring(maxRecords),
-                "------------------------------------------------------------",
-            }
-            for _, record in ipairs(entries) do
-                table.insert(lines, api.FormatRecord(record))
-                table.insert(lines, "------------------------------------------------------------")
-            end
-            return table.concat(lines, "\n")
-        end
-
-        local function attachHealth(character)
-            if not character or character == healthCharacter then return end
-            local humanoid = character:FindFirstChildOfClass("Humanoid")
-            if not humanoid then
-                humanoid = character:WaitForChild("Humanoid", 5)
-            end
-            if not humanoid or not humanoid:IsA("Humanoid") then return end
-            healthCharacter = character
-            lastHealth = humanoid.Health
-            local healthConnection = humanoid.HealthChanged:Connect(function(newHealth)
-                local oldHealth = lastHealth
-                lastHealth = newHealth
-                if oldHealth and newHealth < oldHealth then
-                    local age = os.clock() - (latestSwingAt or 0)
-                    local correlated = latestSwingId ~= nil and age <= 1.25
-                    api.Add(correlated and "PLAYER_DAMAGED_AFTER_SWING" or "PLAYER_DAMAGED_UNCORRELATED", latestTarget, {
-                        oldHealth = oldHealth,
-                        newHealth = newHealth,
-                        damage = oldHealth - newHealth,
-                        correlatedSwing = correlated and latestSwingId or "none",
-                        correlationAgeMs = correlated and (age * 1000) or "stale/no swing",
-                        latestAttacker = latestTarget and latestTarget.Name or "unknown",
-                    }, "danger")
-                elseif oldHealth and newHealth > oldHealth then
-                    api.Add("PLAYER_HEALED", nil, { oldHealth = oldHealth, newHealth = newHealth, healing = newHealth - oldHealth })
-                end
-            end)
-            trackConnection(healthConnection)
-        end
-
+        function api.IsEnabled() return false end
         function api.SetLatestSwing(model, swingId)
             latestTarget = model or latestTarget
             latestSwingId = swingId or latestSwingId
-            latestSwingAt = os.clock()
         end
         function api.GetLatestTarget()
             return latestTarget, latestSwingId
         end
-
-        if LocalPlayer.Character then task.defer(attachHealth, LocalPlayer.Character) end
-        trackConnection(LocalPlayer.CharacterAdded:Connect(function(character)
-            task.defer(attachHealth, character)
-        end))
-
         return api
     end)()
     ENV.BerkshaSwingDiagnostics = SwingDiagnostics
@@ -6422,7 +5663,7 @@ end
 
     local function releaseAutoDisarmGuard()
         if not autoDisarmGuardOwned then return end
-        if Settings.AutoSwingblock == true or userHoldingBlock() then
+        if userHoldingBlock() then
             autoDisarmGuardOwned = false
             return
         end
@@ -7795,7 +7036,7 @@ end
             if disarmPulse.active then stopAutoDisarmPulse("OFF") end
             clearOverride()
             releaseAutoDisarmGuard()
-            -- Swing Diagnostics remains active even when the combat assists are OFF.
+            -- Internal swing tracking remains active even when combat assists are OFF.
             if SwingDiagnostics.IsEnabled()
                 and type(ENV.BerkshaIsMatchActive) == "function"
                 and ENV.BerkshaIsMatchActive() then
@@ -11566,12 +10807,8 @@ do
     })
     corner(copyLogBtn, 5)
     stroke(copyLogBtn, T.Stroke, 1, 0)
-    copyLogBtn.MouseEnter:Connect(function()
-        copyLogBtn.TextColor3 = T.Text
-    end)
-    copyLogBtn.MouseLeave:Connect(function()
-        copyLogBtn.TextColor3 = T.Sub
-    end)
+    copyLogBtn.MouseEnter:Connect(function() copyLogBtn.TextColor3 = T.Text end)
+    copyLogBtn.MouseLeave:Connect(function() copyLogBtn.TextColor3 = T.Sub end)
     copyLogBtn.MouseButton1Click:Connect(function()
         local lines = {}
         for i = #eventLog, 1, -1 do
@@ -11588,9 +10825,7 @@ do
             logEvent("Activity log is empty", "warning")
             return
         end
-        local ok = pcall(function()
-            setclipboard(table.concat(lines, "\n"))
-        end)
+        local ok = pcall(function() setclipboard(table.concat(lines, "\n")) end)
         if ok then
             logEvent("Activity log copied (" .. tostring(#lines) .. " lines)", "success")
         else
@@ -11615,82 +10850,19 @@ do
     })
     corner(activityToggleButton, 5)
     stroke(activityToggleButton, T.Stroke, 1, 0)
-
-    local allLogsToggleButton = new("TextButton", {
-        Name = "AllOverviewLogsToggle",
-        Text = "ALL OFF",
-        Font = Enum.Font.GothamMedium,
-        TextSize = 9,
-        TextColor3 = T.Sub,
-        BackgroundColor3 = T.BG2,
-        BorderSizePixel = 0,
-        AutoButtonColor = false,
-        AnchorPoint = Vector2.new(1, 0.5),
-        Size = UDim2.fromOffset(52, 18),
-        Position = UDim2.new(1, -176, 0.5, 0),
-        Parent = activityHeader,
-        ZIndex = 5,
-    })
-    corner(allLogsToggleButton, 5)
-    stroke(allLogsToggleButton, T.Stroke, 1, 0)
-
     UIRefs.activityLogToggle = activityToggleButton
-    UIRefs.allOverviewLogsToggle = allLogsToggleButton
-    UIRefs.refreshOverviewLogButtons = function()
-        local activityOn = Settings.OverviewActivityLog ~= false
-        local swingLog = ENV.BerkshaSwingDiagnostics
-        local disarmLog = ENV.BerkshaDisarmLog
-        local swingOn = swingLog and type(swingLog.IsEnabled) == "function"
-            and swingLog.IsEnabled() or Settings.OverviewSwingDiagnostics ~= false
-        local disarmOn = disarmLog and type(disarmLog.IsEnabled) == "function"
-            and disarmLog.IsEnabled() or Settings.OverviewDisarmLog ~= false
-
-        activityToggleButton.Text = activityOn and "ACT ON" or "ACT OFF"
-        allLogsToggleButton.Text = activityOn and swingOn and disarmOn and "ALL OFF" or "ALL ON"
-        if UIRefs.logFrame then UIRefs.logFrame.Visible = activityOn end
-        if UIRefs.swingDiagnosticsFeed then UIRefs.swingDiagnosticsFeed.Visible = swingOn end
-        if UIRefs.disarmLogFeed then UIRefs.disarmLogFeed.Visible = disarmOn end
-        if UIRefs.swingDiagnosticsToggle then
-            UIRefs.swingDiagnosticsToggle.Text = swingOn and "SWING ON" or "SWING OFF"
-        end
-        if UIRefs.disarmLogToggle then
-            UIRefs.disarmLogToggle.Text = disarmOn and "DISARM ON" or "DISARM OFF"
-        end
-    end
     UIRefs.setOverviewActivityLog = function(value)
         Settings.OverviewActivityLog = value == true
         if SettingsRuntime and type(SettingsRuntime.scheduleSave) == "function" then
             SettingsRuntime.scheduleSave()
         end
-        if UIRefs.refreshOverviewLogButtons then UIRefs.refreshOverviewLogButtons() end
+        if UIRefs.logFrame then UIRefs.logFrame.Visible = Settings.OverviewActivityLog end
+        activityToggleButton.Text = Settings.OverviewActivityLog and "ACT ON" or "ACT OFF"
     end
-    UIRefs.setOverviewLogs = function(value)
-        local enabled = value == true
-        Settings.OverviewActivityLog = enabled
-        local swingLog = ENV.BerkshaSwingDiagnostics
-        local disarmLog = ENV.BerkshaDisarmLog
-        if swingLog and type(swingLog.SetEnabled) == "function" then swingLog.SetEnabled(enabled) end
-        if disarmLog and type(disarmLog.SetEnabled) == "function" then disarmLog.SetEnabled(enabled) end
-        if SettingsRuntime and type(SettingsRuntime.scheduleSave) == "function" then
-            SettingsRuntime.scheduleSave()
-        end
-        if UIRefs.refreshOverviewLogButtons then UIRefs.refreshOverviewLogButtons() end
-    end
-
     activityToggleButton.MouseEnter:Connect(function() activityToggleButton.TextColor3 = T.Text end)
     activityToggleButton.MouseLeave:Connect(function() activityToggleButton.TextColor3 = T.Sub end)
     activityToggleButton.MouseButton1Click:Connect(function()
         UIRefs.setOverviewActivityLog(Settings.OverviewActivityLog == false)
-    end)
-    allLogsToggleButton.MouseEnter:Connect(function() allLogsToggleButton.TextColor3 = T.Text end)
-    allLogsToggleButton.MouseLeave:Connect(function() allLogsToggleButton.TextColor3 = T.Sub end)
-    allLogsToggleButton.MouseButton1Click:Connect(function()
-        local swingLog = ENV.BerkshaSwingDiagnostics
-        local disarmLog = ENV.BerkshaDisarmLog
-        local allOn = Settings.OverviewActivityLog ~= false
-            and swingLog and swingLog.IsEnabled()
-            and disarmLog and disarmLog.IsEnabled()
-        UIRefs.setOverviewLogs(not allOn)
     end)
 end
 UIRefs.logFrame = new("ScrollingFrame", {
@@ -11716,483 +10888,9 @@ UIRefs.logLayout = new("UIListLayout", {
     SortOrder = Enum.SortOrder.LayoutOrder,
     Parent = UIRefs.logFrame,
 })
-
---// Overview: comprehensive session-wide Swing Diagnostics
-;(function()
-    local diagnostics = ENV.BerkshaSwingDiagnostics
-    if not diagnostics then return end
-
-    local header = createHeader(overview, "SWING DIAGNOSTICS")
-    header.LayoutOrder = 7
-
-    local controls = new("Frame", {
-        Name = "SwingDiagnosticsControls",
-        BackgroundTransparency = 1,
-        Size = UDim2.new(1, 0, 0, 28),
-        LayoutOrder = 8,
-        Parent = overview,
-    })
-    local controlLayout = new("UIListLayout", {
-        FillDirection = Enum.FillDirection.Horizontal,
-        Padding = UDim.new(0, 5),
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Parent = controls,
-    })
-
-    local function makeDiagButton(text, width, order)
-        local button = new("TextButton", {
-            Text = text,
-            Font = Enum.Font.GothamMedium,
-            TextSize = 9,
-            TextColor3 = T.Text,
-            BackgroundColor3 = T.Elem,
-            BorderSizePixel = 0,
-            AutoButtonColor = false,
-            Size = UDim2.fromOffset(width, 25),
-            LayoutOrder = order,
-            Parent = controls,
-        })
-        corner(button, 5)
-        stroke(button, T.Stroke, 1, 0)
-        button.MouseEnter:Connect(function() button.BackgroundColor3 = T.Hover end)
-        button.MouseLeave:Connect(function() button.BackgroundColor3 = T.Elem end)
-        return button
-    end
-
-    local copyButton = makeDiagButton("COPY ALL", 72, 1)
-    local saveButton = makeDiagButton("SAVE .LOG", 76, 2)
-    local clearButton = makeDiagButton("CLEAR", 58, 3)
-    local pauseButton = makeDiagButton("PAUSE", 58, 4)
-    local countLabel = new("TextLabel", {
-        Name = "SwingDiagnosticsCount",
-        Text = "0 / " .. tostring(diagnostics.GetMaxRecords()) .. " events",
-        Font = Enum.Font.Gotham,
-        TextSize = 9,
-        TextColor3 = T.Sub,
-        BackgroundTransparency = 1,
-        Size = UDim2.new(1, -280, 1, 0),
-        LayoutOrder = 5,
-        TextXAlignment = Enum.TextXAlignment.Right,
-        Parent = controls,
-    })
-
-    local feed = new("ScrollingFrame", {
-        Name = "SwingDiagnosticsFeed",
-        BackgroundColor3 = T.BG2,
-        BorderSizePixel = 0,
-        Size = UDim2.new(1, 0, 0, 220),
-        CanvasSize = UDim2.new(0, 0, 0, 0),
-        ScrollBarThickness = 3,
-        ScrollBarImageColor3 = T.Acc,
-        ScrollingDirection = Enum.ScrollingDirection.Y,
-        LayoutOrder = 10,
-        Parent = overview,
-    })
-    corner(feed, 6)
-    stroke(feed, T.Stroke, 1, 0)
-    new("UIPadding", {
-        PaddingLeft = UDim.new(0, 6),
-        PaddingRight = UDim.new(0, 6),
-        PaddingTop = UDim.new(0, 6),
-        PaddingBottom = UDim.new(0, 6),
-        Parent = feed,
-    })
-    local feedLayout = new("UIListLayout", {
-        Padding = UDim.new(0, 4),
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Parent = feed,
-    })
-
-    local visibleRows = {}
-    local maxVisibleRows = 45
-    local feedUpdatePending = false
-    local function updateCount()
-        local stats = { requests = 0, confirmed = 0, skipEvents = 0 }
-        local okStats, currentStats = pcall(function()
-            if type(diagnostics.GetStats) == "function" then
-                return diagnostics.GetStats()
-            end
-            return nil
-        end)
-        if okStats and type(currentStats) == "table" then
-            stats.requests = tonumber(currentStats.requests) or 0
-            stats.confirmed = tonumber(currentStats.confirmed) or 0
-            stats.skipEvents = tonumber(currentStats.skipEvents) or 0
-        elseif type(diagnostics.GetRecords) == "function" then
-            -- Compatibility fallback for older diagnostics API objects.
-            local okRecords, records = pcall(diagnostics.GetRecords)
-            if okRecords and type(records) == "table" then
-                for _, record in ipairs(records) do
-                    local eventName = string.upper(tostring(record.event or ""))
-                    if eventName == "AUTO_DISARM_REQUEST_SENT"
-                        or eventName == "AUTO_DISARM_PULSE_STARTED"
-                        or eventName == "PERFECT_BLOCK_DIRECTION_SENT" then
-                        stats.requests += 1
-                    end
-                    if string.find(eventName, "CONFIRMED", 1, true) then
-                        stats.confirmed += 1
-                    end
-                    if string.find(eventName, "SKIP", 1, true) then
-                        stats.skipEvents += 1
-                    end
-                end
-            end
-        end
-        countLabel.Text = "Req " .. tostring(stats.requests) .. " · OK " .. tostring(stats.confirmed)
-            .. " · Skip " .. tostring(stats.skipEvents) .. " · "
-            .. (diagnostics.IsEnabled() and "REC" or "PAUSED")
-        pauseButton.Text = diagnostics.IsEnabled() and "SWING ON" or "SWING OFF"
-    end
-
-    local function scheduleFeedRefresh()
-        if feedUpdatePending then return end
-        feedUpdatePending = true
-        task.defer(function()
-            feedUpdatePending = false
-            if not feed.Parent or not feedLayout.Parent then return end
-            feed.CanvasSize = UDim2.new(0, 0, 0, feedLayout.AbsoluteContentSize.Y + 12)
-            updateCount()
-        end)
-    end
-
-    local function appendDiagnostic(record)
-        if not feed.Parent then return end
-        local eventName = string.upper(tostring(record.event or "EVENT"))
-        local tint = T.Text
-        if eventName:find("CONFIRMED", 1, true) then
-            tint = T.Green
-        elseif eventName:find("DAMAGE", 1, true) or eventName:find("FAILED", 1, true)
-            or eventName:find("SKIPPED", 1, true) or eventName:find("UNMAPPED", 1, true) then
-            tint = T.Orange
-        elseif eventName:find("SENT", 1, true) or eventName:find("DETECTED", 1, true) then
-            tint = T.Acc
-        end
-        local row = new("TextLabel", {
-            Name = "SwingDiagnosticEntry",
-            Text = diagnostics.FormatRecord(record),
-            Font = Enum.Font.Code,
-            TextSize = 9,
-            TextColor3 = tint,
-            BackgroundColor3 = T.Elem,
-            BackgroundTransparency = 0.12,
-            BorderSizePixel = 0,
-            TextWrapped = true,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            TextYAlignment = Enum.TextYAlignment.Top,
-            AutomaticSize = Enum.AutomaticSize.Y,
-            Size = UDim2.new(1, -2, 0, 0),
-            LayoutOrder = -(record.seq or 0),
-            Parent = feed,
-        })
-        corner(row, 4)
-        new("UIPadding", {
-            PaddingLeft = UDim.new(0, 6),
-            PaddingRight = UDim.new(0, 6),
-            PaddingTop = UDim.new(0, 5),
-            PaddingBottom = UDim.new(0, 5),
-            Parent = row,
-        })
-        table.insert(visibleRows, row)
-        if #visibleRows > maxVisibleRows then
-            local oldest = table.remove(visibleRows, 1)
-            if oldest and oldest.Parent then oldest:Destroy() end
-        end
-        scheduleFeedRefresh()
-    end
-
-    local existingRecords = diagnostics.GetRecords()
-    local firstVisible = math.max(1, #existingRecords - maxVisibleRows + 1)
-    for index = firstVisible, #existingRecords do
-        appendDiagnostic(existingRecords[index])
-    end
-    local subscription = diagnostics.Subscribe(appendDiagnostic)
-    trackConnection(subscription)
-
-    copyButton.MouseButton1Click:Connect(function()
-        local text = diagnostics.ExportText()
-        local ok = pcall(function()
-            if type(setclipboard) ~= "function" then error("clipboard unavailable") end
-            setclipboard(text)
-        end)
-        if ok then
-            logEvent("Swing diagnostics copied (" .. tostring(diagnostics.GetCount()) .. " records)", "success")
-        else
-            logEvent("Swing diagnostics copy failed (clipboard unavailable)", "warning")
-        end
-    end)
-
-    saveButton.MouseButton1Click:Connect(function()
-        local ok, reason = pcall(function()
-            if type(writefile) ~= "function" then error("writefile unavailable") end
-            writefile("Berksha_Swing_Diagnostics.log", diagnostics.ExportText())
-        end)
-        if ok then
-            logEvent("Swing diagnostics saved to Berksha_Swing_Diagnostics.log", "success")
-        else
-            logEvent("Swing diagnostics save failed: " .. tostring(reason), "warning")
-        end
-    end)
-
-    clearButton.MouseButton1Click:Connect(function()
-        diagnostics.Clear()
-        for _, row in ipairs(visibleRows) do
-            if row and row.Parent then row:Destroy() end
-        end
-        table.clear(visibleRows)
-        feed.CanvasSize = UDim2.new(0, 0, 0, 0)
-        updateCount()
-    end)
-
-    UIRefs.swingDiagnosticsToggle = pauseButton
-    UIRefs.swingDiagnosticsFeed = feed
-    pauseButton.MouseButton1Click:Connect(function()
-        diagnostics.SetEnabled(not diagnostics.IsEnabled())
-        updateCount()
-        if UIRefs.refreshOverviewLogButtons then UIRefs.refreshOverviewLogButtons() end
-    end)
-    updateCount()
-end)()
-
---// Overview: dedicated Auto Disarm event log (strictly disarm events only)
-;(function()
-    local diagnostics = ENV.BerkshaDisarmLog
-    if not diagnostics then return end
-
-    local header = createHeader(overview, "DISARM LOG")
-    header.LayoutOrder = 11
-
-    local controls = new("Frame", {
-        Name = "DisarmLogControls",
-        BackgroundTransparency = 1,
-        Size = UDim2.new(1, 0, 0, 28),
-        LayoutOrder = 12,
-        Parent = overview,
-    })
-    new("UIListLayout", {
-        FillDirection = Enum.FillDirection.Horizontal,
-        Padding = UDim.new(0, 5),
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Parent = controls,
-    })
-
-    local function makeDisarmButton(label, width, order)
-        local button = new("TextButton", {
-            Text = label,
-            Font = Enum.Font.GothamMedium,
-            TextSize = 9,
-            TextColor3 = T.Text,
-            BackgroundColor3 = T.Elem,
-            BorderSizePixel = 0,
-            AutoButtonColor = false,
-            Size = UDim2.fromOffset(width, 25),
-            LayoutOrder = order,
-            Parent = controls,
-        })
-        corner(button, 5)
-        stroke(button, T.Stroke, 1, 0)
-        button.MouseEnter:Connect(function() button.BackgroundColor3 = T.Hover end)
-        button.MouseLeave:Connect(function() button.BackgroundColor3 = T.Elem end)
-        return button
-    end
-
-    local copyButton = makeDisarmButton("COPY", 58, 1)
-    local saveButton = makeDisarmButton("SAVE .LOG", 76, 2)
-    local clearButton = makeDisarmButton("CLEAR", 58, 3)
-    local pauseButton = makeDisarmButton("DISARM ON", 72, 4)
-    local countLabel = new("TextLabel", {
-        Name = "DisarmLogCount",
-        Text = "0 / " .. tostring(diagnostics.GetMaxRecords()) .. " events",
-        Font = Enum.Font.Gotham,
-        TextSize = 8,
-        TextColor3 = T.Sub,
-        BackgroundTransparency = 1,
-        Size = UDim2.new(1, -284, 1, 0),
-        LayoutOrder = 5,
-        TextXAlignment = Enum.TextXAlignment.Right,
-        TextTruncate = Enum.TextTruncate.AtEnd,
-        Parent = controls,
-    })
-
-    local styleStatsLabel = addText(overview, "BY SABER: waiting for confirmed samples", 8, T.Sub, 18, false)
-    styleStatsLabel.LayoutOrder = 13
-
-    local feed = new("ScrollingFrame", {
-        Name = "DisarmLogFeed",
-        BackgroundColor3 = T.BG2,
-        BorderSizePixel = 0,
-        Size = UDim2.new(1, 0, 0, 220),
-        CanvasSize = UDim2.new(0, 0, 0, 0),
-        ScrollBarThickness = 3,
-        ScrollBarImageColor3 = T.Acc,
-        ScrollingDirection = Enum.ScrollingDirection.Y,
-        LayoutOrder = 14,
-        Parent = overview,
-    })
-    corner(feed, 6)
-    stroke(feed, T.Stroke, 1, 0)
-    new("UIPadding", {
-        PaddingLeft = UDim.new(0, 6),
-        PaddingRight = UDim.new(0, 6),
-        PaddingTop = UDim.new(0, 6),
-        PaddingBottom = UDim.new(0, 6),
-        Parent = feed,
-    })
-    local feedLayout = new("UIListLayout", {
-        Padding = UDim.new(0, 4),
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        Parent = feed,
-    })
-
-    local visibleRows = {}
-    local maxVisibleRows = 45
-    local feedUpdatePending = false
-    local function updateCount()
-        local stats = diagnostics.GetStats()
-        local average = stats.latencySamples > 0
-            and string.format("%.0fms", stats.latencyTotalMs / stats.latencySamples) or "--"
-        countLabel.Text = "R" .. tostring(stats.requests)
-            .. " OK" .. tostring(stats.confirmed)
-            .. " S" .. tostring(stats.skipEvents)
-            .. " F" .. tostring(stats.failed)
-            .. " C" .. tostring(stats.coalescedEvents or 0)
-            .. " " .. average
-
-        local byStyle = {}
-        for styleKey, styleData in pairs(stats.byStyle or {}) do
-            local requests = tonumber(styleData.requests) or 0
-            if requests > 0 then
-                table.insert(byStyle, {
-                    key = styleKey,
-                    requests = requests,
-                    confirmed = tonumber(styleData.confirmed) or 0,
-                })
-            end
-        end
-        table.sort(byStyle, function(a, b)
-            if a.requests == b.requests then return a.key < b.key end
-            return a.requests > b.requests
-        end)
-        local styleParts = {}
-        for index = 1, math.min(4, #byStyle) do
-            local item = byStyle[index]
-            table.insert(styleParts, item.key .. " " .. tostring(item.confirmed) .. "/" .. tostring(item.requests))
-        end
-        styleStatsLabel.Text = #styleParts > 0
-            and ("BY SABER (confirmed/requests): " .. table.concat(styleParts, " · "))
-            or "BY SABER: waiting for confirmed samples"
-        pauseButton.Text = diagnostics.IsEnabled() and "DISARM ON" or "DISARM OFF"
-    end
-
-    local function scheduleFeedRefresh()
-        if feedUpdatePending then return end
-        feedUpdatePending = true
-        task.defer(function()
-            feedUpdatePending = false
-            if not feed.Parent or not feedLayout.Parent then return end
-            feed.CanvasSize = UDim2.new(0, 0, 0, feedLayout.AbsoluteContentSize.Y + 12)
-            updateCount()
-        end)
-    end
-
-    local function appendDisarmRecord(record)
-        if not feed.Parent then return end
-        local eventName = string.upper(tostring(record.event or "DISARM_EVENT"))
-        local tint = T.Text
-        if eventName:find("CONFIRMED", 1, true) then
-            tint = T.Green
-        elseif eventName:find("FAILED", 1, true) or eventName:find("SKIP", 1, true)
-            or eventName:find("BLOCKED", 1, true) or eventName:find("STOP", 1, true) then
-            tint = T.Orange
-        elseif eventName:find("SENT", 1, true) or eventName:find("STARTED", 1, true)
-            or eventName:find("PREARMED", 1, true) then
-            tint = T.Acc
-        end
-        local row = new("TextLabel", {
-            Name = "DisarmLogEntry",
-            Text = diagnostics.FormatRecord(record),
-            Font = Enum.Font.Code,
-            TextSize = 9,
-            TextColor3 = tint,
-            BackgroundColor3 = T.Elem,
-            BackgroundTransparency = 0.12,
-            BorderSizePixel = 0,
-            TextWrapped = true,
-            TextXAlignment = Enum.TextXAlignment.Left,
-            TextYAlignment = Enum.TextYAlignment.Top,
-            AutomaticSize = Enum.AutomaticSize.Y,
-            Size = UDim2.new(1, -2, 0, 0),
-            LayoutOrder = -(record.seq or 0),
-            Parent = feed,
-        })
-        corner(row, 4)
-        new("UIPadding", {
-            PaddingLeft = UDim.new(0, 6),
-            PaddingRight = UDim.new(0, 6),
-            PaddingTop = UDim.new(0, 5),
-            PaddingBottom = UDim.new(0, 5),
-            Parent = row,
-        })
-        table.insert(visibleRows, row)
-        if #visibleRows > maxVisibleRows then
-            local oldest = table.remove(visibleRows, 1)
-            if oldest and oldest.Parent then oldest:Destroy() end
-        end
-        scheduleFeedRefresh()
-    end
-
-    local existingRecords = diagnostics.GetRecords()
-    local firstVisible = math.max(1, #existingRecords - maxVisibleRows + 1)
-    for index = firstVisible, #existingRecords do
-        appendDisarmRecord(existingRecords[index])
-    end
-    trackConnection(diagnostics.Subscribe(appendDisarmRecord))
-
-    copyButton.MouseButton1Click:Connect(function()
-        local ok = pcall(function()
-            if type(setclipboard) ~= "function" then error("clipboard unavailable") end
-            setclipboard(diagnostics.ExportText())
-        end)
-        if ok then
-            logEvent("Disarm log copied (" .. tostring(diagnostics.GetCount()) .. " records)", "success")
-        else
-            logEvent("Disarm log copy failed (clipboard unavailable)", "warning")
-        end
-    end)
-
-    saveButton.MouseButton1Click:Connect(function()
-        local ok, reason = pcall(function()
-            if type(writefile) ~= "function" then error("writefile unavailable") end
-            writefile("Berksha_Disarm_Diagnostics.log", diagnostics.ExportText())
-        end)
-        if ok then
-            logEvent("Disarm log saved to Berksha_Disarm_Diagnostics.log", "success")
-        else
-            logEvent("Disarm log save failed: " .. tostring(reason), "warning")
-        end
-    end)
-
-    clearButton.MouseButton1Click:Connect(function()
-        diagnostics.Clear()
-        for _, row in ipairs(visibleRows) do
-            if row and row.Parent then row:Destroy() end
-        end
-        table.clear(visibleRows)
-        feed.CanvasSize = UDim2.new(0, 0, 0, 0)
-        updateCount()
-    end)
-
-    UIRefs.disarmLogToggle = pauseButton
-    UIRefs.disarmLogFeed = feed
-    pauseButton.MouseButton1Click:Connect(function()
-        diagnostics.SetEnabled(not diagnostics.IsEnabled())
-        updateCount()
-        if UIRefs.refreshOverviewLogButtons then UIRefs.refreshOverviewLogButtons() end
-    end)
-    updateCount()
-end)()
-
-if UIRefs.refreshOverviewLogButtons then
-    UIRefs.refreshOverviewLogButtons()
+UIRefs.logFrame.Visible = Settings.OverviewActivityLog ~= false
+if UIRefs.activityLogToggle then
+    UIRefs.activityLogToggle.Text = Settings.OverviewActivityLog ~= false and "ACT ON" or "ACT OFF"
 end
 
 --// PvP page: Auto Half (Feint zur Swing-Mitte + Follow Up Swing)
@@ -12883,15 +11581,6 @@ UIRefs.autoDisarmToggleControl = createToggle(pvpPage, "Auto Disarm", Settings.A
         -- Stop any in-flight pulse and release the temporary guard immediately;
         -- do not wait for the next Heartbeat to process the OFF state.
         pcall(function() PerfectBlock.step(os.clock()) end)
-        pcall(function()
-            local disarmLog = ENV.BerkshaDisarmLog
-            if disarmLog and type(disarmLog.Add) == "function" then
-                disarmLog.Add("AUTO_DISARM_DISABLED", nil, {
-                    enabled = false,
-                    cleanup = "pulse and temporary guard released immediately by OFF callback",
-                }, "info")
-            end
-        end)
         logEvent("Auto Disarm OFF")
         setDisarmStatus("OFF")
     end
@@ -12943,11 +11632,12 @@ UIRefs.autoHalfToggleControl = createToggle(pvpPage, "Enable Auto Half", Setting
     end
 end)
 UIRefs.autoHalfToggleControl.instance.LayoutOrder = 24
+createKeybindRow(pvpPage, "Auto Half Hotkey", "AutoHalfHotkey").instance.LayoutOrder = 25
 createSlider(pvpPage, "Q / Feint Timing", 40, 260, Settings.HalfDelayMs, function(value)
     Settings.HalfDelayMs = math.clamp(math.floor(value + 0.5), 40, 260)
 end, function(value)
     return tostring(math.floor(value + 0.5)) .. " ms"
-end).instance.LayoutOrder = 25
+end).instance.LayoutOrder = 26
 createToggle(pvpPage, "Follow Up Swing", Settings.HalfAutoClick, function(value)
     Settings.HalfAutoClick = value
     if value then
@@ -12955,12 +11645,12 @@ createToggle(pvpPage, "Follow Up Swing", Settings.HalfAutoClick, function(value)
     else
         logEvent("Auto Half follow-up OFF · Q still returns the swing")
     end
-end, true).instance.LayoutOrder = 26
+end, true).instance.LayoutOrder = 27
 createSlider(pvpPage, "Fallback Follow Up Delay", 180, 500, Settings.HalfClickDelayMs, function(value)
     Settings.HalfClickDelayMs = math.clamp(math.floor(value + 0.5), 180, 500)
 end, function(value)
     return tostring(math.floor(value + 0.5)) .. " ms"
-end).instance.LayoutOrder = 27
+end).instance.LayoutOrder = 28
 createToggle(pvpPage, "Multi Swing Chain", Settings.AutoHalfMultiSwing, function(value)
     Settings.AutoHalfMultiSwing = value
     if value then
@@ -12968,33 +11658,15 @@ createToggle(pvpPage, "Multi Swing Chain", Settings.AutoHalfMultiSwing, function
     else
         logEvent("Multi Swing Chain OFF", "normal")
     end
-end, true).instance.LayoutOrder = 28
+end, true).instance.LayoutOrder = 29
 createSlider(pvpPage, "Maximum Chain Swings", 2, 10, Settings.HalfMultiSwingCount, function(value)
     Settings.HalfMultiSwingCount = math.clamp(math.floor(value + 0.5), 2, 10)
 end, function(value)
     return tostring(math.floor(value + 0.5)) .. " swings"
-end).instance.LayoutOrder = 29
+end).instance.LayoutOrder = 30
 UIRefs.autoHalfStatus = addText(pvpPage, Settings.AutoHalf and "Auto Half: armed · waiting for your next swing" or "Auto Half: OFF", 9, T.Sub, 22, false)
-UIRefs.autoHalfStatus.LayoutOrder = 29.5
+UIRefs.autoHalfStatus.LayoutOrder = 31
 
-createHeader(pvpPage, "AUTO SWINGBLOCK").LayoutOrder = 32
-UIRefs.autoSwingblockToggleControl = createToggle(pvpPage, "Enable Auto Swingblock", Settings.AutoSwingblock, function(value)
-    Settings.AutoSwingblock = value
-    AutoSwingblockRuntime.nextAttemptAt = 0
-    if value then
-        connectMirror()
-        SaberCache.preload({ "ClientState", "ServerState", "Block" }, "Auto Swingblock")
-        autoSwingblockStatus("starting native guard")
-        logEvent("Auto Swingblock ON · maintaining the game's native directional block", "success")
-    else
-        releaseAutoSwingblock()
-        autoSwingblockStatus("OFF")
-        logEvent("Auto Swingblock OFF")
-    end
-end)
-UIRefs.autoSwingblockToggleControl.instance.LayoutOrder = 33
-UIRefs.autoSwingblockStatus = addText(pvpPage, "Auto Swingblock: " .. (Settings.AutoSwingblock and "starting native guard" or "OFF"), 9, T.Sub, 22, false)
-UIRefs.autoSwingblockStatus.LayoutOrder = 34
 if Settings.AutoHalf then
     connectMirror()
     halfSetStatus("armed · waiting for your next swing")
@@ -13003,11 +11675,6 @@ if Settings.AutoDisarm then
     connectMirror()
     SaberCache.preload({ "ClientState", "ServerState", "Block", "ManualBlock" }, "saved Auto Disarm setting")
     PerfectBlock.prepare()
-end
-if Settings.AutoSwingblock then
-    connectMirror()
-    SaberCache.preload({ "ClientState", "ServerState", "Block" }, "saved Auto Swingblock setting")
-    autoSwingblockStatus("starting native guard")
 end
 
 -- Combat hotkey capture/dispatch. Capture has priority over toggling and is safe
@@ -13032,6 +11699,7 @@ trackConnection(UserInputService.InputBegan:Connect(function(input, processed)
             end
             local conflict = false
             for settingName, assignedKey in pairs({
+                AutoHalfHotkey = Settings.AutoHalfHotkey,
                 AutoSlapHotkey = Settings.AutoSlapHotkey,
                 PerfectBlockHotkey = Settings.PerfectBlockHotkey,
                 AutoDisarmHotkey = Settings.AutoDisarmHotkey,
@@ -13065,7 +11733,10 @@ trackConnection(UserInputService.InputBegan:Connect(function(input, processed)
     local keyName = input.KeyCode.Name
     if keyName == "Unknown" or (os.clock() - SettingsRuntime.lastCombatHotkeyAt) < 0.22 then return end
 
-    if keyName == Settings.AutoSlapHotkey and keyName ~= "None" then
+    if keyName == Settings.AutoHalfHotkey and keyName ~= "None" then
+        SettingsRuntime.lastCombatHotkeyAt = os.clock()
+        UIRefs.autoHalfToggleControl.set(not UIRefs.autoHalfToggleControl.get())
+    elseif keyName == Settings.AutoSlapHotkey and keyName ~= "None" then
         SettingsRuntime.lastCombatHotkeyAt = os.clock()
         UIRefs.autoSlapToggleControl.set(not UIRefs.autoSlapToggleControl.get())
     elseif keyName == Settings.PerfectBlockHotkey and keyName ~= "None" then
@@ -14953,7 +13624,6 @@ end
 trackConnection(RunService.Heartbeat:Connect(function(deltaTime)
     if not alive then return end
     stepAutoHalf()
-    stepAutoSwingblock(os.clock())
     stepPermaBlock(os.clock())
     stepAutoPush(os.clock())
     stepAutoSlap(os.clock())
@@ -15081,8 +13751,6 @@ local function unload()
     ENV.BerkshaSwingDiagnostics = nil
     pcall(Dmg.shutdown)
     pcall(PerfectBlock.shutdown)
-    ENV.BerkshaDisarmLog = nil
-    pcall(releaseAutoSwingblock)
     for _, connection in ipairs(connections) do
         pcall(function() connection:Disconnect() end)
     end
@@ -15110,7 +13778,7 @@ saveSettingsSnapshot()
 
 local placeInfo = "?"
 pcall(function() placeInfo = tostring(game.PlaceId) end)
-logEvent("Saber Showdown Berksha v4.4.43 loaded (Place " .. placeInfo .. ")", "success")
+logEvent("Saber Showdown Berksha v4.4.44 loaded (Place " .. placeInfo .. ")", "success")
 -- Warm native modules in the background so the first combat event does not pay
 -- the ModuleScript replication/require cost during an active swing.
 SaberCache.preload({ "ClientState", "ServerState", "Block", "ManualBlock", "Feint", "Swing", "PrimaryAction" },
